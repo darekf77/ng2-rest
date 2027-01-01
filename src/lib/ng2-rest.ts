@@ -354,9 +354,85 @@ export function interpolateParamsToUrl(params: Object, url: string): string {
 //#region fetch interceptors
 
 export type FetchResponse = Response;
+export type Ng2RestFetch = (
+  url: string,
+  init: RequestInit,
+) => Promise<Response>;
+
+const ng2RestTransports = new Map<string, Ng2RestFetch>();
+
+function transportKey(
+  strategy: Exclude<ResourceStrategy, 'http'>,
+  origin?: string,
+): string {
+  return `${strategy}:${origin || '*'}`;
+}
+
+export function registerTransport(
+  strategy: Exclude<ResourceStrategy, 'http'>,
+  fetchHandler: Ng2RestFetch,
+  origin?: string,
+): void;
+export function registerTransport(
+  origin: string,
+  strategy: Exclude<ResourceStrategy, 'http'>,
+  fetchHandler: Ng2RestFetch,
+): void;
+export function registerTransport(
+  strategyOrOrigin: Exclude<ResourceStrategy, 'http'> | string,
+  fetchHandlerOrStrategy: Ng2RestFetch | Exclude<ResourceStrategy, 'http'>,
+  originOrFetchHandler?: string | Ng2RestFetch,
+): void {
+  let strategy: Exclude<ResourceStrategy, 'http'>;
+  let fetchHandler: Ng2RestFetch;
+  let origin: string | undefined;
+
+  if (typeof fetchHandlerOrStrategy === 'string') {
+    strategy = fetchHandlerOrStrategy;
+    origin = strategyOrOrigin;
+    fetchHandler = originOrFetchHandler as Ng2RestFetch;
+  } else {
+    strategy = strategyOrOrigin as Exclude<ResourceStrategy, 'http'>;
+    fetchHandler = fetchHandlerOrStrategy;
+    origin =
+      typeof originOrFetchHandler === 'string'
+        ? originOrFetchHandler
+        : undefined;
+  }
+
+  ng2RestTransports.set(transportKey(strategy, origin), fetchHandler);
+}
+
+export function unregisterTransport(
+  strategy: Exclude<ResourceStrategy, 'http'>,
+  origin?: string,
+): void {
+  ng2RestTransports.delete(transportKey(strategy, origin));
+}
+
+async function executeRegisteredTransport(
+  strategy: Exclude<ResourceStrategy, 'http'>,
+  origin: string,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  const handler =
+    ng2RestTransports.get(transportKey(strategy, origin)) ||
+    ng2RestTransports.get(transportKey(strategy));
+
+  if (!handler) {
+    throw new Error(
+      `[ng2-rest] Local transport "${strategy}" is not registered for origin "${origin}".`,
+    );
+  }
+
+  return handler(url, init);
+}
 
 export interface TaonFetchRequestConfig extends Ng2RestFetchRequestConfig {
   url: string;
+  strategy?: ResourceStrategy;
+  transportOrigin?: string;
 }
 
 export interface FetchTaonHttpHandler<T = any> {
@@ -387,7 +463,7 @@ export interface TaonFetchClientInterceptor<T = any> {
 
 export class FetchBackendHandler<T = any> implements FetchTaonHttpHandler<T> {
   handle(req: TaonFetchRequestConfig): Observable<FetchResponse> {
-    const { url, ...requestInit } = req;
+    const { url, strategy, transportOrigin, ...requestInit } = req;
 
     return from(
       (async () => {
@@ -405,10 +481,20 @@ export class FetchBackendHandler<T = any> implements FetchTaonHttpHandler<T> {
         }
         //#endregion
 
-        const response = await fetch(url, {
+        const init = {
           ...requestInit,
           headers,
-        });
+        } as RequestInit;
+
+        const response =
+          strategy && strategy !== 'http'
+            ? await executeRegisteredTransport(
+                strategy,
+                transportOrigin || new URL(url).origin,
+                url,
+                init,
+              )
+            : await fetch(url, init);
 
         //#region @backend
         if (globalFetchCookieJar && requestInit.credentials !== 'omit') {
@@ -1256,6 +1342,8 @@ class ResourceResponseHttp<DATA = any, ERROR = any> extends ResourceResponse<
       headers: headersObj,
       signal: abortSignal,
       credentials: 'include',
+      strategy: this.options.strategy || 'http',
+      transportOrigin: this.urlOrigin,
       ...requestInit,
     };
 
@@ -1566,6 +1654,47 @@ class Reauthenticate401Manager {
 
 //#region resource namespace
 export namespace Resource {
+  export function registerTransport(
+    strategy: Exclude<ResourceStrategy, 'http'>,
+    fetchHandler: Ng2RestFetch,
+    origin?: string,
+  ): void;
+  export function registerTransport(
+    origin: string,
+    strategy: Exclude<ResourceStrategy, 'http'>,
+    fetchHandler: Ng2RestFetch,
+  ): void;
+  export function registerTransport(
+    strategyOrOrigin: Exclude<ResourceStrategy, 'http'> | string,
+    fetchHandlerOrStrategy: Ng2RestFetch | Exclude<ResourceStrategy, 'http'>,
+    originOrFetchHandler?: string | Ng2RestFetch,
+  ): void {
+    if (typeof fetchHandlerOrStrategy === 'string') {
+      ng2RestTransports.set(
+        transportKey(fetchHandlerOrStrategy, strategyOrOrigin),
+        originOrFetchHandler as Ng2RestFetch,
+      );
+      return;
+    }
+
+    ng2RestTransports.set(
+      transportKey(
+        strategyOrOrigin as Exclude<ResourceStrategy, 'http'>,
+        typeof originOrFetchHandler === 'string'
+          ? originOrFetchHandler
+          : undefined,
+      ),
+      fetchHandlerOrStrategy,
+    );
+  }
+
+  export function unregisterTransport(
+    strategy: Exclude<ResourceStrategy, 'http'>,
+    origin?: string,
+  ): void {
+    ng2RestTransports.delete(transportKey(strategy, origin));
+  }
+
   export const globalInterceptors = new Map<
     string,
     TaonFetchClientInterceptor
@@ -1685,7 +1814,11 @@ Instead use nested approach:            /book/:bookid/author/:authorid
                 );
               }
 
-              if (options.strategy === 'http') {
+              if (
+                options.strategy === 'http' ||
+                options.strategy === 'ipc-electron' ||
+                options.strategy === 'js-mock'
+              ) {
                 return new ResourceResponseHttp(
                   methodName,
                   localUrl.origin,
@@ -1699,10 +1832,6 @@ Instead use nested approach:            /book/:bookid/author/:authorid
                   globalInterceptors,
                   methodsInterceptors,
                 );
-              } else if (options.strategy === 'ipc-electron') {
-                // TODO later
-              } else if (options.strategy === 'js-mock') {
-                // TODO later
               }
             };
           }
