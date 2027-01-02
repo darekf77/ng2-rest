@@ -1372,15 +1372,7 @@ class ResourceResponseHttp<DATA = any, ERROR = any> extends ResourceResponse<
 
         // console.log('[401] starting/waiting for reauthentication');
 
-        const reauthenticated = await Reauthenticate401Manager.run(async () => {
-          // console.log('[401] callback START');
-
-          const result = await fetchConfig.reauthenticateOn401();
-
-          // console.log('[401] callback END', result);
-
-          return result;
-        });
+        const reauthenticated = await Reauthenticate401Manager.run(fetchConfig.reauthenticateOn401);
 
         // console.log('[401] manager resolved', reauthenticated);
 
@@ -1622,8 +1614,8 @@ export type Ng2RestFetchRequestConfig = {
    * If callback resolves to true, original request
    * will be retried exactly once.
    *
-   * Concurrent 401 responses share the same
-   * in-progress reauthentication Promise.
+   * Concurrent 401 responses with the same callback share a Promise.
+   * Use a stable callback per authentication session/context.
    */
   reauthenticateOn401?: () => Promise<boolean>;
 } & RequestInit;
@@ -1632,22 +1624,24 @@ export type Ng2RestFetchRequestConfig = {
 
 //#region reauthenticate manager
 class Reauthenticate401Manager {
-  private static inProgress?: Promise<boolean>;
+  private static readonly inProgress = new WeakMap<() => Promise<boolean>, Promise<boolean>>();
 
   static async run(reauthenticate: () => Promise<boolean>): Promise<boolean> {
-    if (!this.inProgress) {
-      this.inProgress = Promise.resolve()
+    let inProgress = this.inProgress.get(reauthenticate);
+    if (!inProgress) {
+      inProgress = Promise.resolve()
         .then(() => reauthenticate())
         .catch(error => {
           console.error('[ng2-rest] Reauthentication failed.', error);
           return false;
         })
         .finally(() => {
-          this.inProgress = undefined;
+          this.inProgress.delete(reauthenticate);
         });
+      this.inProgress.set(reauthenticate, inProgress);
     }
 
-    return this.inProgress;
+    return inProgress;
   }
 }
 //#endregion
